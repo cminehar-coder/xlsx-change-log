@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Virtual environments
+venv/
+env/
+.venv/
+.env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Sample / private Excel files — keep public examples only
+examples/private/
+*.xlsm
+*.xlsx
+!examples/public/**/*.xlsx
+!examples/public/**/*.xlsm
+
+# Output
+*.csv
+*.tmp
+/tmp/
+output/
+
+# Test cache
+.pytest_cache/
+.coverage
+htmlcov/
