@@ -395,6 +395,227 @@ def print_summary(rows, per_sheet_summary, used_reference):
         print(f"  MISSING (logged, but no diff):       {counts['MISSING']}")
 
 
+# ---------------------------------------------------------------------------
+# Optional: write a highlighted copy of the modified workbook
+# ---------------------------------------------------------------------------
+
+# Change types whose rows correspond to a cell present in the modified workbook
+# (i.e., something we can actually highlight). REMOVED_CELL is excluded because
+# the cell isn't in `modified`; same for REMOVED_SHEET and REMOVED_DATA_VALIDATION.
+HIGHLIGHTABLE_TYPES = {
+    "NEW_CELL", "FORMULA", "VALUE", "STYLE",
+    "FORMULA+VALUE", "FORMULA+STYLE", "VALUE+STYLE",
+    "FORMULA+VALUE+STYLE",
+    "NEW_DATA_VALIDATION",  # cells with new data validations exist in modified
+}
+
+
+def apply_highlight(modified_path, output_path, rows, color_hex):
+    """Write a copy of `modified_path` to `output_path` with changed cells highlighted.
+
+    Strategy: extract the .xlsm zip, add one new fill (color_hex) to xl/styles.xml,
+    clone each base cellXfs entry encountered with the new fillId, and rewrite each
+    changed cell's `s="N"` attribute to point at the cloned style. Preserves
+    every cell's original number format, font, alignment, and borders.
+    """
+    import shutil
+    import tempfile
+
+    if len(color_hex) == 6:
+        color_hex = "FF" + color_hex  # add alpha
+    color_hex = color_hex.upper()
+
+    # Group cells to highlight by sheet
+    by_sheet = {}
+    for r in rows:
+        if r["Change Type"] not in HIGHLIGHTABLE_TYPES:
+            continue
+        sheet = r["Sheet"]
+        cell_or_ref = r["Cell"]
+        # Skip workbook-level / non-cell rows
+        if sheet.startswith("(") or "(entire sheet)" in cell_or_ref:
+            continue
+        # Expand sqref ranges for data validations (e.g. "D125:D125" or "A1 B2")
+        for cell in _expand_sqref(cell_or_ref):
+            by_sheet.setdefault(sheet, set()).add(cell)
+
+    if not by_sheet:
+        print("No highlightable cells found; --highlight skipped.")
+        return
+
+    total = sum(len(v) for v in by_sheet.values())
+    print(f"\nHighlighting {total} cells across {len(by_sheet)} sheets (color #{color_hex[2:]})...")
+
+    # Extract zip to a temp workdir
+    workdir = tempfile.mkdtemp(prefix="xlsx_highlight_")
+    try:
+        with zipfile.ZipFile(modified_path) as z:
+            z.extractall(workdir)
+
+        # Build sheet name -> XML path map from the just-extracted workbook.xml
+        with zipfile.ZipFile(modified_path) as z:
+            sheet_paths = discover_sheets(z)
+
+        # Read styles.xml
+        styles_path = os.path.join(workdir, "xl/styles.xml")
+        with open(styles_path) as f:
+            styles_xml = f.read()
+
+        # Read all the sheet XMLs we need
+        sheet_xmls = {}
+        for sheet in by_sheet:
+            rel = sheet_paths.get(sheet)
+            if not rel:
+                print(f"  warning: sheet {sheet!r} not found in modified workbook; skipping")
+                continue
+            full = os.path.join(workdir, rel)
+            with open(full) as f:
+                sheet_xmls[sheet] = f.read()
+
+        # Collect unique base style indices across all cells
+        base_styles = set()
+        for sheet, cells in by_sheet.items():
+            xml = sheet_xmls.get(sheet)
+            if xml is None:
+                continue
+            for cell in cells:
+                base_styles.add(_get_cell_style(xml, cell))
+
+        # Patch styles.xml: add new fill + clone xfs
+        styles_xml, style_map = _patch_styles(styles_xml, base_styles, color_hex)
+        with open(styles_path, "w") as f:
+            f.write(styles_xml)
+
+        # Rewrite each cell with its highlight style index
+        for sheet, cells in by_sheet.items():
+            xml = sheet_xmls.get(sheet)
+            if xml is None:
+                continue
+            for cell in cells:
+                base = _get_cell_style(xml, cell)
+                new_idx = style_map[base]
+                xml = _set_cell_style(xml, cell, new_idx)
+            rel = sheet_paths[sheet]
+            with open(os.path.join(workdir, rel), "w") as f:
+                f.write(xml)
+
+        # Repack
+        if os.path.exists(output_path):
+            os.remove(output_path)
+        with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED) as z:
+            for root, _, files in os.walk(workdir):
+                for fn in files:
+                    full = os.path.join(root, fn)
+                    arc = os.path.relpath(full, workdir).replace(os.sep, "/")
+                    z.write(full, arc)
+        print(f"Wrote {output_path} ({os.path.getsize(output_path):,} bytes)")
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _expand_sqref(ref):
+    """Expand a sqref string (one or more space-separated ranges) into a list of cells.
+
+    Examples:
+      'D125'        -> ['D125']
+      'D125:D127'   -> ['D125', 'D126', 'D127']
+      'A1 B2:B3'    -> ['A1', 'B2', 'B3']
+    """
+    out = []
+    for part in ref.split():
+        m = re.match(r"^([A-Z]+)(\d+):([A-Z]+)(\d+)$", part)
+        if m:
+            c1, r1, c2, r2 = m.groups()
+            for row in range(int(r1), int(r2) + 1):
+                for c in range(col_to_int(c1), col_to_int(c2) + 1):
+                    out.append(f"{int_to_col(c)}{row}")
+        elif re.match(r"^[A-Z]+\d+$", part):
+            out.append(part)
+    return out
+
+
+def _get_cell_style(sheet_xml, addr):
+    m = re.search(rf'<c r="{addr}"([^>]*)>', sheet_xml)
+    if not m:
+        return 0
+    ms = re.search(r'\bs="(\d+)"', m.group(1))
+    return int(ms.group(1)) if ms else 0
+
+
+def _set_cell_style(sheet_xml, addr, new_style_idx):
+    pat = rf'(<c r="{addr}")([^>]*)(/?>)'
+
+    def sub(m):
+        head, attrs, close = m.group(1), m.group(2), m.group(3)
+        if re.search(r'\bs="\d+"', attrs):
+            new_attrs = re.sub(r'\bs="\d+"', f's="{new_style_idx}"', attrs)
+        else:
+            new_attrs = f' s="{new_style_idx}"' + attrs
+        return head + new_attrs + close
+
+    new_xml, n = re.subn(pat, sub, sheet_xml, count=1)
+    if n != 1:
+        # Cell might not exist as a populated <c>; ignore silently
+        return sheet_xml
+    return new_xml
+
+
+def _patch_styles(styles_xml, base_style_indices, color_hex):
+    """Add a new fill + cloned cellXfs entries; return (new_xml, base_idx -> new_idx map)."""
+    new_fill_xml = (
+        f'<fill><patternFill patternType="solid">'
+        f'<fgColor rgb="{color_hex}"/><bgColor indexed="64"/>'
+        f'</patternFill></fill>'
+    )
+
+    # 1. Add fill
+    m_fills = re.search(r'<fills count="(\d+)">(.*?)</fills>', styles_xml, re.DOTALL)
+    old_count = int(m_fills.group(1))
+    new_fill_idx = old_count
+    new_fills_block = (
+        f'<fills count="{old_count + 1}">{m_fills.group(2)}{new_fill_xml}</fills>'
+    )
+    styles_xml = styles_xml[:m_fills.start()] + new_fills_block + styles_xml[m_fills.end():]
+
+    # 2. Parse cellXfs (lazy regex — never let [^/]* swallow a self-closing /> inside)
+    m_xfs = re.search(r'<cellXfs count="(\d+)">(.*?)</cellXfs>', styles_xml, re.DOTALL)
+    old_xf_count = int(m_xfs.group(1))
+    xf_block = m_xfs.group(2)
+    xfs = re.findall(r'<xf\b[^>]*?(?:/>|>.*?</xf>)', xf_block, re.DOTALL)
+
+    style_map = {}
+    new_xfs = []
+    next_idx = old_xf_count
+    for base in sorted(base_style_indices):
+        try:
+            orig_xf = xfs[base]
+        except IndexError:
+            orig_xf = xfs[0]
+        new_xf = _clone_xf_with_fill(orig_xf, new_fill_idx)
+        new_xfs.append(new_xf)
+        style_map[base] = next_idx
+        next_idx += 1
+
+    new_xfs_block = (
+        f'<cellXfs count="{old_xf_count + len(new_xfs)}">{xf_block}{"".join(new_xfs)}</cellXfs>'
+    )
+    styles_xml = styles_xml[:m_xfs.start()] + new_xfs_block + styles_xml[m_xfs.end():]
+    return styles_xml, style_map
+
+
+def _clone_xf_with_fill(orig_xf, new_fill_idx):
+    new_xf = orig_xf
+    if re.search(r'\bfillId="\d+"', new_xf):
+        new_xf = re.sub(r'\bfillId="\d+"', f'fillId="{new_fill_idx}"', new_xf)
+    else:
+        new_xf = re.sub(r'(<xf\b)', rf'\1 fillId="{new_fill_idx}"', new_xf, count=1)
+    if re.search(r'\bapplyFill="\d"', new_xf):
+        new_xf = re.sub(r'\bapplyFill="\d"', 'applyFill="1"', new_xf)
+    else:
+        new_xf = re.sub(r'(<xf\b)', r'\1 applyFill="1"', new_xf, count=1)
+    return new_xf
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="xlsx-change-log",
@@ -413,6 +634,12 @@ Examples:
 
   Keep empty-cell drops (default is to treat them as noise):
     python3 xlsx_change_log.py orig.xlsx new.xlsx --keep-empty-drops
+
+  Write a highlighted copy of the modified workbook (neither input is touched):
+    python3 xlsx_change_log.py orig.xlsx new.xlsx --highlight new-highlighted.xlsx
+
+  Custom highlight color (8-digit AARRGGBB or 6-digit RGB):
+    python3 xlsx_change_log.py orig.xlsx new.xlsx --highlight out.xlsx --highlight-color FFFF00
 """,
     )
     parser.add_argument("original", help="Path to the unmodified workbook (.xlsx or .xlsm)")
@@ -429,6 +656,13 @@ Examples:
                              "Default is to filter these as noise.")
     parser.add_argument("--summary-only", action="store_true",
                         help="Print summary to stdout, do not write CSV.")
+    parser.add_argument("--highlight", default=None, metavar="OUTFILE",
+                        help="Write a copy of the modified workbook to OUTFILE with every "
+                             "changed cell highlighted. Neither input file is modified.")
+    parser.add_argument("--highlight-color", default="FF66CC", metavar="HEX",
+                        help="Fill color for --highlight, as a 6- or 8-digit hex string "
+                             "(default: FF66CC, hot pink). 6 digits are treated as RGB; "
+                             "8 digits as AARRGGBB.")
     args = parser.parse_args(argv)
 
     for p in (args.original, args.modified):
@@ -444,6 +678,10 @@ Examples:
         write_csv(rows, args.out)
         print(f"Wrote {args.out} ({len(rows)} rows)")
     print_summary(rows, summary, used_reference=bool(args.reference))
+
+    if args.highlight:
+        apply_highlight(args.modified, args.highlight, rows, args.highlight_color)
+
     return 0
 
 

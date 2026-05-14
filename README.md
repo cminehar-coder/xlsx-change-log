@@ -88,11 +88,32 @@ python3 xlsx_change_log.py orig.xlsx new.xlsx --summary-only
 
 Useful for CI / shell pipelines.
 
+### 5. "Show me the changes visually — highlight the modified cells"
+
+```bash
+python3 xlsx_change_log.py orig.xlsx new.xlsx --highlight new-highlighted.xlsx
+```
+
+Writes a **copy** of `new.xlsx` to `new-highlighted.xlsx` with every changed cell filled in hot pink. Neither input file is modified. Pick your own color with `--highlight-color`:
+
+```bash
+# Yellow
+python3 xlsx_change_log.py orig.xlsx new.xlsx --highlight out.xlsx --highlight-color FFFF00
+
+# Light blue
+python3 xlsx_change_log.py orig.xlsx new.xlsx --highlight out.xlsx --highlight-color 87CEEB
+```
+
+Accepts 6-digit RGB or 8-digit AARRGGBB. Default is `FF66CC` (hot pink) — chosen because most TEA workbooks don't use it natively, so highlighted cells stand out unambiguously.
+
+What gets highlighted: cells present in the modified workbook that differ from the original — i.e. `NEW_CELL`, `FORMULA`, `VALUE`, `STYLE`, and combinations. Removed cells, sheet-level changes, and workbook-level defined-name changes are skipped (no cell to highlight). Original number formats, fonts, alignments, and borders are preserved on each highlighted cell by cloning that cell's existing style entry and only swapping the fill.
+
 ## CLI reference
 
 ```
 usage: xlsx-change-log [-h] [--out OUT] [--reference REFERENCE]
                        [--no-style] [--keep-empty-drops] [--summary-only]
+                       [--highlight OUTFILE] [--highlight-color HEX]
                        original modified
 
 positional arguments:
@@ -108,6 +129,11 @@ options:
   --keep-empty-drops    Include cell removals where the original was an
                         empty placeholder. Default is to filter as noise.
   --summary-only        Print summary to stdout, do not write CSV.
+  --highlight OUTFILE   Write a copy of the modified workbook to OUTFILE
+                        with every changed cell highlighted. Neither input
+                        file is modified.
+  --highlight-color HEX Fill color for --highlight, as 6- or 8-digit hex
+                        (default: FF66CC, hot pink).
 ```
 
 ## Reference-CSV format
